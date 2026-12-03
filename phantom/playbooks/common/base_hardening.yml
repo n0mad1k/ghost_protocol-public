@@ -115,6 +115,7 @@
         rule: allow
         port: "{{ _ssh_port }}"
         proto: tcp
+        from_ip: "{{ chat_operator_source | default(omit) }}"
 
     - name: Enable UFW
       ufw:

@@ -79,7 +79,8 @@ def gather_config(config):
     config["matrix_macaroon_secret"] = secrets.token_hex(32)
 
     # Cloudflare Tunnel (optional)
-    if config.get("domain") and not is_ip:
+    if (config.get("domain") and not is_ip and
+            config.get("chat_access_mode", "none") == "none"):
         if config.get("cf_tunnel_token"):
             print(f"  {CYAN}│{RESET}  CF tunnel token: {WHITE}***{RESET} {GREY}(from .env){RESET}")
         else:

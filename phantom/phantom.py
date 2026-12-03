@@ -13,6 +13,7 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -263,13 +264,14 @@ def _redact_cmd(cmd):
     return " ".join(redacted)
 
 
-def run_playbook(playbook_path, config, extra_vars=None):
+def run_playbook(playbook_path, config, extra_vars=None, private_vars=None):
     """Execute an Ansible playbook with streaming output and log capture.
 
     Args:
         playbook_path: Path object or string to the playbook file.
         config: Deployment config dict.
         extra_vars: Optional dict of extra Ansible variables.
+        private_vars: Optional owner-only variables for this invocation only.
 
     Returns:
         True if playbook succeeded, False otherwise.
@@ -279,10 +281,23 @@ def run_playbook(playbook_path, config, extra_vars=None):
         err(f"Playbook not found: {playbook_path}")
         return False
 
-    deployment_id = config["deployment_id"]
     cmd = ["ansible-playbook", str(playbook_path)]
+    if config.get("chat_artifact_dir"):
+        from utils.chat_network import CHAT_SECRET_KEYS
+        private_vars = {**(private_vars or {}), **{
+            key: config[key] for key in CHAT_SECRET_KEYS if key in config}}
 
-    # Build vars file in work dir
+    if private_vars:
+        # Only the file path reaches process arguments or the Ansible command log.
+        with tempfile.NamedTemporaryFile(mode="w", prefix="phantom-play-", suffix=".json") as stream:
+            json.dump(private_vars, stream)
+            stream.flush()
+            return _run_playbook(cmd + ["-e", f"@{stream.name}"], playbook_path, config, extra_vars)
+    return _run_playbook(cmd, playbook_path, config, extra_vars)
+
+
+def _run_playbook(cmd, playbook_path, config, extra_vars):
+    deployment_id = config["deployment_id"]
     vars_file = WORK_DIR / deployment_id / "vars.yaml"
     vars_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -291,6 +306,10 @@ def run_playbook(playbook_path, config, extra_vars=None):
                           "relay_api_token", "email_relay_password", "email_admin_password",
                           "email_first_password", "relay_psk"}
     _secret_vars = {k for k in _exclude_from_vars if k != "become_password" and config.get(k)}
+    if config.get("chat_artifact_dir"):
+        from utils.chat_network import CHAT_SECRET_KEYS
+        _exclude_from_vars |= CHAT_SECRET_KEYS | {"tailscale_auth_key", "wireguard_peer_file",
+                                                  "chat_tailscale_auth_key", "chat_join_profile"}
     vars_config = {k: v for k, v in config.items() if k not in _exclude_from_vars}
 
     try:
@@ -483,6 +502,11 @@ def save_deploy_info(config):
     _SECRETS_KEYS = {"api_token", "relay_api_token", "aws_secret_key", "become_password",
                      "smtp_password", "voip_sip_password", "email_relay_password",
                      "email_admin_password", "email_first_password", "relay_psk"}
+    if config.get("chat_artifact_dir"):
+        from utils.chat_network import CHAT_SECRET_KEYS, store_credentials
+        store_credentials(config, Path(config["chat_artifact_dir"]) / "credentials.json")
+        _SECRETS_KEYS |= CHAT_SECRET_KEYS | {"tailscale_auth_key", "wireguard_peer_file",
+                                            "chat_tailscale_auth_key", "chat_join_profile"}
     json_file = deploy_dir / "deploy_info.json"
     safe_config = {k: v for k, v in config.items() if k not in _SECRETS_KEYS}
     with open(json_file, "w") as f:
@@ -530,10 +554,11 @@ def _quick_start(config, target):
     if stype == "matrix":
         qs.append(("Web UI", f"https://{domain}"))
         if config.get("matrix_element_web"):
-            qs.append(("Element", f"https://element.{domain}"))
+            qs.append(("Element", f"https://{domain}" if config.get("chat_deployment") else
+                       f"https://element.{domain}"))
         if config.get("matrix_admin_user"):
             qs.append(("Admin", config["matrix_admin_user"]))
-        if config.get("matrix_admin_password"):
+        if config.get("matrix_admin_password") and not config.get("chat_deployment"):
             qs.append(("Password", config["matrix_admin_password"]))
         qs.append(("Next step", "Log in to Element and start messaging"))
     elif stype == "vpn":
@@ -648,7 +673,7 @@ def _write_info_file(info_file, config, deployment_id, label, target, ssh_key,
         f.write(f"SSH Command: {ssh_cmd}\n")
         if config.get("matrix_admin_user"):
             f.write(f"Matrix Admin: {config['matrix_admin_user']}\n")
-        if config.get("matrix_admin_password"):
+        if config.get("matrix_admin_password") and not config.get("chat_artifact_dir"):
             f.write(f"Matrix Password: {config['matrix_admin_password']}\n")
         if config.get("cloud_admin_user"):
             f.write(f"Nextcloud Admin: {config['cloud_admin_user']}\n")
@@ -660,8 +685,11 @@ def _write_info_file(info_file, config, deployment_id, label, target, ssh_key,
             artifact_dir = config.get("tak_artifact_dir", "")
             f.write(f"TAK Connection Package: {artifact_dir}/tak-connection-{deployment_id}.zip\n")
             f.write(f"TAK Admin Certificate: {artifact_dir}/tak-admin-{deployment_id}.p12\n")
-            f.write(f"TAK Client Password: {config.get('tak_cert_password', '')}\n")
-            f.write(f"TAK CA Password: {config.get('tak_ca_password', '')}\n")
+            if not config.get("chat_artifact_dir"):
+                f.write(f"TAK Client Password: {config.get('tak_cert_password', '')}\n")
+                f.write(f"TAK CA Password: {config.get('tak_ca_password', '')}\n")
+        if config.get("chat_artifact_dir"):
+            f.write(f"Chat Credentials: {config['chat_artifact_dir']}/credentials.json\n")
         qs = _quick_start(config, target)
         if qs:
             f.write(f"\nQuick Start:\n")
@@ -1687,7 +1715,8 @@ def _relay_finalize_playbook():
 
 # ─── Deployment Orchestration ───────────────────────────────────────────────
 
-def deploy(server_type, config, service_playbook=None):
+def deploy(server_type, config, service_playbook=None, *, approved=False,
+           before_hardening=None, before_service=None, private_vars=None, after_service=None):
     """Full deployment pipeline: summarize -> confirm -> provision -> configure.
 
     Follows c2itall pattern: on ANY failure after provisioning, auto-teardown.
@@ -1720,8 +1749,7 @@ def deploy(server_type, config, service_playbook=None):
             print(f"  {WHITE}{k}:{RESET} {_display_value(k, v)}")
     print(f"{CYAN}{'─' * 60}{RESET}")
 
-    confirm = input(f"\n  {MAGENTA}Deploy? [y/N]:{RESET} ").strip().lower()
-    if confirm != "y":
+    if not approved and input(f"\n  {MAGENTA}Deploy? [y/N]:{RESET} ").strip().lower() != "y":
         warn("Deployment cancelled.")
         return False
 
@@ -1754,7 +1782,9 @@ def deploy(server_type, config, service_playbook=None):
             # Instance may already exist (API call succeeded, SSH wait timed out)
             # Always attempt teardown — cleanup playbook uses ignore_errors
             warn("Attempting teardown in case instance was created...")
-            teardown_instance(config)
+            cleaned = teardown_instance(config)
+            if before_hardening and not cleaned:
+                config["_chat_rollback_pending"] = True
             return False
         # Read back the provisioned host IP
         if host_file is None:
@@ -1764,16 +1794,24 @@ def deploy(server_type, config, service_playbook=None):
             ok(f"Provisioned server: {config['target_host']}")
         else:
             err("Provisioning completed but no host IP was returned.")
-            teardown_instance(config)
+            cleaned = teardown_instance(config)
+            if before_hardening and not cleaned:
+                config["_chat_rollback_pending"] = True
             return False
 
     # ── Post-provisioning: hardening + service config ─────────────────────
     # Any failure here tears down the cloud instance (matches c2itall pattern)
     try:
+        if before_hardening and not run_playbook(before_hardening, config):
+            raise RuntimeError("Pre-hardening playbook failed")
+
         # Base hardening
         info("Applying base hardening...")
         if not run_playbook(PLAYBOOKS_DIR / "common/base_hardening.yml", config):
             raise RuntimeError("Base hardening failed")
+
+        if before_service and not run_playbook(before_service, config, private_vars=private_vars):
+            raise RuntimeError("Pre-service playbook failed")
 
         # ── Email relay VPS provisioning (before main service) ─────────
         if server_type == "email" and config.get("email_relay_mode") == "vps":
@@ -1802,6 +1840,9 @@ def deploy(server_type, config, service_playbook=None):
             info(f"Configuring {server_type}...")
             if not run_playbook(playbook, config):
                 raise RuntimeError(f"Service configuration failed for {server_type}")
+
+        if after_service and not run_playbook(after_service, config):
+            raise RuntimeError("Post-service playbook failed")
 
         # ── Finalize email relay tunnel ────────────────────────────────
         if server_type == "email" and config.get("email_relay_mode") == "vps":
@@ -1841,7 +1882,9 @@ def deploy(server_type, config, service_playbook=None):
             teardown_instance(relay_id)
         if is_cloud:
             warn("Tearing down provisioned instance...")
-            teardown_instance(config)
+            cleaned = teardown_instance(config)
+            if before_hardening and not cleaned:
+                config["_chat_rollback_pending"] = True
         return False
 
 

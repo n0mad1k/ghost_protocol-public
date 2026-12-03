@@ -15,6 +15,9 @@
     content: |
       server {
           listen 80;
+          {% if chat_access_mode is defined %}
+          listen [::]:80;
+          {% endif %}
           server_name {{ matrix_domain }};
           location /.well-known/acme-challenge/ { root /var/www/certbot; }
           location / { return 200 'phantom setup in progress'; add_header Content-Type text/plain; }
@@ -36,6 +39,26 @@
   include_tasks: ../../common/tls_setup.yml
   vars:
     _tls_domain: "{{ matrix_domain }}"
+    _tls_private: "{{ chat_private | default(false) }}"
+
+- name: Transfer the Matrix TLS trust certificate through management SSH
+  fetch:
+    src: "{{ _ssl_cert }}"
+    dest: "{{ chat_tls_ca }}"
+    flat: true
+  when:
+    - chat_tls_ca is defined
+    - _is_selfsigned | bool
+
+- name: Discard previous trust material when a public CA certificate is installed
+  file:
+    path: "{{ chat_tls_ca }}"
+    state: absent
+  delegate_to: localhost
+  become: false
+  when:
+    - chat_tls_ca is defined
+    - not (_is_selfsigned | bool)
 
 - name: Disable server tokens in nginx
   lineinfile:
@@ -61,6 +84,9 @@
 
       server {
           listen 80;
+          {% if chat_access_mode is defined %}
+          listen [::]:80;
+          {% endif %}
           server_name {{ matrix_domain }};
           location /.well-known/acme-challenge/ { root /var/www/certbot; }
           location / { return 301 https://$host$request_uri; }
@@ -68,7 +94,15 @@
 
       server {
           listen 443 ssl http2;
+          {% if chat_access_mode is defined %}
+          listen [::]:443 ssl http2;
+          {% endif %}
+          {% if matrix_federation_enabled | default(true) | bool %}
           listen 8448 ssl http2;
+          {% if chat_access_mode is defined %}
+          listen [::]:8448 ssl http2;
+          {% endif %}
+          {% endif %}
           server_name {{ matrix_domain }};
 
           # TLS
@@ -95,9 +129,16 @@
 
           client_max_body_size 50m;
 
-          # Block Synapse admin API from external access
-          location /_synapse/admin {
+          # The host firewall restricts the private listener to the selected tunnel.
+          location ^~ /_synapse/admin {
+              {% if chat_private | default(false) | bool %}
+              proxy_pass http://127.0.0.1:8008;
+              proxy_set_header X-Forwarded-For $remote_addr;
+              proxy_set_header X-Forwarded-Proto $scheme;
+              proxy_set_header Host $host;
+              {% else %}
               return 403;
+              {% endif %}
           }
 
           # Login endpoint — strict rate limit
@@ -108,6 +149,10 @@
               proxy_set_header X-Forwarded-Proto $scheme;
               proxy_set_header Host $host;
           }
+
+          {% if not (matrix_federation_enabled | default(true) | bool) %}
+          location ~* ^/_matrix/(federation|key)(/|$) { return 404; }
+          {% endif %}
 
           # Matrix client + federation API
           location ~* ^(\/_matrix|\/_synapse\/client) {
@@ -121,8 +166,12 @@
           }
 
           location /.well-known/matrix/server {
+              {% if matrix_federation_enabled | default(true) | bool %}
               return 200 '{"m.server": "{{ matrix_domain }}:443"}';
               add_header Content-Type application/json;
+              {% else %}
+              return 404;
+              {% endif %}
           }
 
           location /.well-known/matrix/client {
@@ -140,3 +189,16 @@
       }
     mode: "0644"
   notify: reload nginx
+
+- name: Apply the finished Matrix proxy configuration
+  meta: flush_handlers
+
+- name: Verify Matrix HTTPS using its advertised hostname
+  command:
+    argv: >-
+      {{ ['curl', '--silent', '--show-error', '--fail', '--max-time', '15']
+          + (['--cacert', _ssl_cert] if _is_selfsigned | bool else [])
+          + ['--resolve', matrix_domain ~ ':443:127.0.0.1',
+             'https://' ~ matrix_domain ~ '/_matrix/client/versions'] }}
+  changed_when: false
+  when: chat_access_mode is defined

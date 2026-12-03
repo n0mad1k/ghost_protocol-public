@@ -71,6 +71,7 @@
     rule: allow
     port: "8448"
     proto: tcp
+  when: chat_access_mode is not defined and matrix_federation_enabled | default(true) | bool
 
 - name: Allow HTTP/HTTPS through UFW
   ufw:
@@ -80,6 +81,7 @@
   loop:
     - "80"
     - "443"
+  when: chat_access_mode is not defined
 
 - name: Enable and start Synapse
   service:

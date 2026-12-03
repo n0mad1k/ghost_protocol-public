@@ -13,7 +13,7 @@ listeners:
     bind_addresses:
       - '127.0.0.1'
     resources:
-      - names: [client, federation]
+      - names: [client{% if matrix_federation | default(true) | bool %}, federation{% endif %}]
         compress: false
 
 database:

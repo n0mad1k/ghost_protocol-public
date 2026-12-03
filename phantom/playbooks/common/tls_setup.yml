@@ -7,7 +7,8 @@
 - name: Detect if domain is public (not IP, not .local/.lan/.home/.internal/.test)
   set_fact:
     _is_public_domain: >-
-      {{ _tls_domain is not regex('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+      {{ not (_tls_private | default(false) | bool)
+         and _tls_domain is not regex('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
          and _tls_domain is not regex('\.(local|lan|home|internal|test)$')
          and _tls_domain is not regex('^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)')
          and _tls_domain is not regex('^(localhost|127\.)') }}
@@ -93,9 +94,11 @@
     src: ../common/templates/setup-cert.sh.j2
     dest: /usr/local/bin/setup-cert
     mode: "0755"
+  when: not (_tls_private | default(false) | bool)
 
 - name: Deploy Cloudflare Tunnel setup script to /usr/local/bin
   template:
     src: ../common/templates/setup-tunnel.sh.j2
     dest: /usr/local/bin/setup-tunnel
     mode: "0755"
+  when: not (_tls_private | default(false) | bool)
