@@ -16,7 +16,7 @@
 
     - name: Configure Cloudflare Tunnel
       include_tasks: ../common/tasks/cloudflare_tunnel.yml
-      when: cf_tunnel_token is defined and cf_tunnel_token != ""
+      when: cf_tunnel_token is defined and cf_tunnel_token != "" and not (chat_private | default(false) | bool)
 
     - name: Include Nextcloud configuration
       include_tasks: tasks/configure.yml

@@ -509,9 +509,16 @@ def save_deploy_info(config):
                                             "chat_tailscale_auth_key", "chat_join_profile"}
     json_file = deploy_dir / "deploy_info.json"
     safe_config = {k: v for k, v in config.items() if k not in _SECRETS_KEYS}
-    with open(json_file, "w") as f:
-        json.dump(safe_config, f, indent=2, default=str)
-    os.chmod(json_file, 0o600)
+    # Enrollment reads this record to identify an existing host on each retry.
+    with tempfile.NamedTemporaryFile(mode="w", dir=deploy_dir, delete=False) as staged:
+        temporary_record = Path(staged.name)
+        try:
+            json.dump(safe_config, staged, indent=2, default=str)
+            staged.flush()
+            os.fsync(staged.fileno())
+            os.replace(temporary_record, json_file)
+        finally:
+            temporary_record.unlink(missing_ok=True)
 
     # ── Terminal summary ──────────────────────────────────────────────────
     print(f"\n{CYAN}{'═' * 60}{RESET}")
@@ -580,7 +587,7 @@ def _quick_start(config, target):
         qs.append(("Web UI", f"https://{domain}"))
         if config.get("cloud_admin_user"):
             qs.append(("Admin", config["cloud_admin_user"]))
-        if config.get("cloud_admin_password"):
+        if config.get("cloud_admin_password") and not config.get("chat_artifact_dir"):
             qs.append(("Password", config["cloud_admin_password"]))
         qs.append(("Next step", "Log in, install Nextcloud desktop/mobile clients"))
     elif stype == "vault":
@@ -688,7 +695,9 @@ def _write_info_file(info_file, config, deployment_id, label, target, ssh_key,
             if not config.get("chat_artifact_dir"):
                 f.write(f"TAK Client Password: {config.get('tak_cert_password', '')}\n")
                 f.write(f"TAK CA Password: {config.get('tak_ca_password', '')}\n")
-        if config.get("chat_artifact_dir"):
+        if config.get("provider_workload") == "share":
+            f.write("Nextcloud admin password on host: /var/www/nextcloud/.admin_password\n")
+        elif config.get("chat_artifact_dir"):
             f.write(f"Chat Credentials: {config['chat_artifact_dir']}/credentials.json\n")
         qs = _quick_start(config, target)
         if qs:

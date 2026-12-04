@@ -2,12 +2,14 @@
 # Nextcloud database, app, and service configuration
 
 - name: Generate MariaDB password for Nextcloud
+  no_log: true
   shell: LC_ALL=C tr -dc A-Za-z0-9 < /dev/urandom | head -c 32
   register: nc_db_password_gen
   args:
     creates: /var/www/nextcloud/.db_password
 
 - name: Save DB password
+  no_log: true
   copy:
     content: "{{ nc_db_password_gen.stdout }}"
     dest: /var/www/nextcloud/.db_password
@@ -17,11 +19,13 @@
   when: nc_db_password_gen.changed
 
 - name: Read saved DB password
+  no_log: true
   slurp:
     src: /var/www/nextcloud/.db_password
   register: nc_db_password_file
 
 - name: Set DB password fact
+  no_log: true
   set_fact:
     nc_db_pass: "{{ (nc_db_password_file.content | b64decode).strip() }}"
 
@@ -34,6 +38,7 @@
     login_unix_socket: /var/run/mysqld/mysqld.sock
 
 - name: Create Nextcloud MariaDB user
+  no_log: true
   mysql_user:
     name: nextcloud
     password: "{{ nc_db_pass }}"
@@ -42,9 +47,22 @@
     state: present
     login_unix_socket: /var/run/mysqld/mysqld.sock
 
+- name: Check whether Nextcloud has already been installed
+  stat:
+    path: /var/www/nextcloud/config/config.php
+  register: nc_installed
+
+- name: Select the initial administrator password
+  set_fact:
+    nc_initial_admin_password: "{{ cloud_admin_password | default(lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']), true) }}"
+  when: not nc_installed.stat.exists
+  no_log: true
+
 - name: Save admin password
+  when: not nc_installed.stat.exists
+  no_log: true
   copy:
-    content: "{{ cloud_admin_password }}"
+    content: "{{ nc_initial_admin_password }}"
     dest: /var/www/nextcloud/.admin_password
     owner: www-data
     group: www-data
@@ -93,6 +111,8 @@
   meta: flush_handlers
 
 - name: Install Nextcloud via occ
+  when: not nc_installed.stat.exists
+  no_log: true
   become_user: www-data
   command: >
     php /var/www/nextcloud/occ maintenance:install
@@ -101,7 +121,7 @@
     --database-user nextcloud
     --database-pass "{{ nc_db_pass }}"
     --admin-user "{{ nextcloud_admin }}"
-    --admin-pass "{{ cloud_admin_password }}"
+    --admin-pass "{{ nc_initial_admin_password }}"
     --data-dir /var/www/nextcloud/data
   args:
     creates: /var/www/nextcloud/config/config.php
@@ -149,6 +169,7 @@
   changed_when: true
 
 - name: Remove default files from admin user
+  when: not nc_installed.stat.exists
   shell: |
     rm -rf /var/www/nextcloud/data/{{ nextcloud_admin }}/files/Documents
     rm -rf /var/www/nextcloud/data/{{ nextcloud_admin }}/files/Photos
@@ -162,6 +183,7 @@
   changed_when: true
 
 - name: Rescan admin files after cleanup
+  when: not nc_installed.stat.exists
   become_user: www-data
   command: "php /var/www/nextcloud/occ files:scan {{ nextcloud_admin }}"
   changed_when: true

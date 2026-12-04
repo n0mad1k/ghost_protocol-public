@@ -15,9 +15,16 @@
     content: |
       server {
           listen 80;
+          {% if provider_workload | default('') == 'share' %}
+          listen [::]:80;
+          {% endif %}
           server_name {{ nextcloud_domain }};
           location /.well-known/acme-challenge/ { root /var/www/certbot; }
+          {% if provider_workload | default('') == 'share' %}
+          location / { return 301 https://$host$request_uri; }
+          {% else %}
           location / { return 200 'phantom setup in progress'; add_header Content-Type text/plain; }
+          {% endif %}
       }
     mode: "0644"
   notify: reload nginx
@@ -36,6 +43,7 @@
   include_tasks: ../../common/tls_setup.yml
   vars:
     _tls_domain: "{{ nextcloud_domain }}"
+    _tls_private: "{{ chat_private | default(false) }}"
 
 - name: Deploy SSL nginx config
   copy:
@@ -47,6 +55,9 @@
 
       server {
           listen 80;
+          {% if provider_workload | default('') == 'share' %}
+          listen [::]:80;
+          {% endif %}
           server_name {{ nextcloud_domain }};
           location /.well-known/acme-challenge/ { root /var/www/certbot; }
           location / { return 301 https://$host$request_uri; }
@@ -54,6 +65,9 @@
 
       server {
           listen 443 ssl http2;
+          {% if provider_workload | default('') == 'share' %}
+          listen [::]:443 ssl http2;
+          {% endif %}
           server_name {{ nextcloud_domain }};
 
           ssl_certificate {{ _ssl_cert }};

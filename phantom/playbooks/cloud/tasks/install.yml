@@ -116,6 +116,7 @@
     rule: allow
     port: "{{ item }}"
     proto: tcp
+  when: not (chat_private | default(false) | bool)
   loop:
     - "80"
     - "443"
